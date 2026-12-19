@@ -1,13 +1,13 @@
 import { validateContact, type ContactFields } from "@/lib/validate-contact";
 import { site } from "@/content/site";
+import nodemailer from "nodemailer";
 
 /**
  * The contact endpoint.
  *
- * Delivery is through Resend's HTTP API, called with fetch so the project needs
- * no SDK. The key never leaves the server. If the environment is not configured
- * the endpoint says so plainly and the form falls back to a mailto link, rather
- * than accepting a message it cannot deliver.
+ * Each submission is emailed to my inbox via Gmail SMTP with an app password.
+ * Credentials never leave the server. If Gmail is not configured the endpoint
+ * says so and the form falls back to a prefilled mailto link.
  */
 
 export const runtime = "nodejs";
@@ -32,6 +32,27 @@ function rateLimited(ip: string): boolean {
   }
 
   return recent.length > MAX_PER_WINDOW;
+}
+
+type Lead = {
+  name: string;
+  email: string;
+  message: string;
+};
+
+async function sendGmail(user: string, pass: string, to: string, lead: Lead) {
+  const transport = nodemailer.createTransport({
+    service: "gmail",
+    auth: { user, pass },
+  });
+  await transport.sendMail({
+    // Gmail only sends as the authenticated account; reply-to reaches the visitor.
+    from: `Portfolio <${user}>`,
+    to,
+    replyTo: `${lead.name} <${lead.email}>`,
+    subject: `Portfolio enquiry — ${lead.name}`,
+    text: `From: ${lead.name} <${lead.email}>\n\n${lead.message}`,
+  });
 }
 
 function json(body: unknown, status: number) {
@@ -68,41 +89,24 @@ export async function POST(request: Request) {
   const errors = validateContact(body);
   if (Object.keys(errors).length > 0) return json({ errors }, 422);
 
-  const apiKey = process.env.RESEND_API_KEY;
-  const from = process.env.CONTACT_FROM_EMAIL;
-  const to = process.env.CONTACT_TO_EMAIL ?? site.email;
+  const gmailUser = process.env.GMAIL_USER;
+  const gmailPass = process.env.GMAIL_APP_PASSWORD;
+  const to = process.env.CONTACT_TO_EMAIL || site.email;
 
-  if (!apiKey || !from) {
+  if (!gmailUser || !gmailPass) {
     return json({ error: "not_configured" }, 503);
   }
 
-  const name = body.name!.trim();
-  const email = body.email!.trim();
-  const message = body.message!.trim();
+  const lead: Lead = {
+    name: body.name!.trim(),
+    email: body.email!.trim(),
+    message: body.message!.trim(),
+  };
 
   try {
-    const response = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        from,
-        to,
-        reply_to: email,
-        subject: `Portfolio enquiry — ${name}`,
-        text: `From: ${name} <${email}>\n\n${message}`,
-      }),
-    });
-
-    if (!response.ok) {
-      // The provider's response may carry details that are not mine to leak.
-      console.error("contact: delivery failed", response.status);
-      return json({ error: "Sending failed. Please email me directly." }, 502);
-    }
+    await sendGmail(gmailUser, gmailPass, to, lead);
   } catch (error) {
-    console.error("contact: delivery threw", error);
+    console.error("contact: delivery failed", error);
     return json({ error: "Sending failed. Please email me directly." }, 502);
   }
 
